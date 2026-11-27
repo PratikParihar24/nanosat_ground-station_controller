@@ -1,5 +1,6 @@
 # src/backend.py
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import serial  # pip install pyserial
 import json
@@ -8,9 +9,17 @@ import time
 import csv
 import os
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 
-app = FastAPI()
+app = FastAPI(title="NGSC V3.0 Ground Backend")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # --- UMBILICAL CORD (SERIAL) CONFIGURATION ---
 SIMULATION_MODE = os.getenv("RENDER") is not None or os.getenv("SIMULATION_MODE") == "True"
@@ -204,6 +213,15 @@ def simulated_telemetry_loop():
             ground_state["telemetry"]["roll"] = roll
             ground_state["telemetry"]["yaw"] = yaw
             ground_state["telemetry"]["light"] = light
+            status_snapshot = dict(ground_state["telemetry"]["status"])
+
+        _log_telemetry_packet({
+            "pitch": round(pitch, 2),
+            "roll": round(roll, 2),
+            "yaw": round(yaw, 2),
+            "light": light,
+            "status": status_snapshot,
+        })
             
         time.sleep(0.1)
 
@@ -252,9 +270,175 @@ def get_status():
         return ground_state
 
 
+class ModeRequest(BaseModel):
+    mode: str  # "SIM" or "HIL"
+
+
+@app.post("/api/mode")
+def set_data_source_mode(req: ModeRequest):
+    global SIMULATION_MODE
+    target = req.mode.upper().strip()
+    if target == "SIM":
+        SIMULATION_MODE = True
+        _close_serial_port()
+        return {"status": "success", "source_mode": "SIM"}
+    elif target == "HIL":
+        SIMULATION_MODE = False
+        return {"status": "success", "source_mode": "HIL", "com_port": COM_PORT}
+    return {"status": "error", "message": "Invalid mode. Use SIM or HIL."}
+
+
+_orbit_engine = None
+_orbit_lock = threading.Lock()
+
+
+def _get_orbit_engine():
+    global _orbit_engine
+    with _orbit_lock:
+        if _orbit_engine is None:
+            from src.orbit_engine import OrbitEngine
+            _orbit_engine = OrbitEngine()
+        return _orbit_engine
+
+
+@app.get("/api/orbit/live")
+def get_live_orbit(satellite: str = "ISS (ZARYA)"):
+    try:
+        engine = _get_orbit_engine()
+        sat = engine.get_satellite_by_name(satellite)
+        if sat is not None:
+            t_now = engine.ts.now()
+            geocentric = sat.at(t_now)
+            subpoint = geocentric.subpoint()
+            vel = geocentric.velocity.km_per_s
+            speed = math.sqrt(vel[0] ** 2 + vel[1] ** 2 + vel[2] ** 2)
+            # Compute full ~96-minute orbital ground track
+            track = []
+            for m in range(-45, 51, 2):
+                t_pt = engine.ts.utc(
+                    t_now.utc_datetime() + timedelta(minutes=m)
+                )
+                sp = sat.at(t_pt).subpoint()
+                track.append([round(sp.longitude.degrees, 3), round(sp.latitude.degrees, 3)])
+            return {
+                "satellite": satellite,
+                "lat": round(subpoint.latitude.degrees, 4),
+                "lon": round(subpoint.longitude.degrees, 4),
+                "alt_km": round(subpoint.elevation.km, 2),
+                "vel_kms": round(speed, 2),
+                "track": track,
+                "source": "SGP4",
+            }
+    except Exception as e:
+        print(f"[ORBIT FALLBACK] {e}")
+
+    # Graceful fallback if Skyfield/TLEs aren't available
+    t = time.time()
+    lat = round(51.6 * math.sin(t / 40.0), 4)
+    lon = round(((t * 2.5) % 360.0) - 180.0, 4)
+    return {
+        "satellite": satellite,
+        "lat": lat,
+        "lon": lon,
+        "alt_km": 418.4,
+        "vel_kms": 7.66,
+        "track": [[((lon + i * 6 + 180) % 360) - 180, 51.6 * math.sin((t + i * 24) / 40.0)] for i in range(-10, 15)],
+        "source": "FALLBACK",
+    }
+
+
 @app.get("/keep-alive")
 def keep_alive():
     return {"status": "alive"}
+
+
+@app.get("/api/satellites")
+def get_satellites():
+    config_path = os.path.abspath("config/satellites.json")
+    if os.path.exists(config_path):
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            return {"satellites": [], "error": str(e)}
+    return {
+        "satellites": [
+            {"name": "ISS (ZARYA)", "norad_id": 25544, "freq_mhz": 145.800},
+            {"name": "GTUSAT-1", "norad_id": 99901, "freq_mhz": 437.500},
+            {"name": "NOAA 19", "norad_id": 33591, "freq_mhz": 137.100},
+        ]
+    }
+
+
+@app.get("/api/passes")
+def get_passes(satellite: str = "ISS (ZARYA)"):
+    now = datetime.utcnow()
+    passes = []
+    offsets = [4, 98, 194, 290, 385]
+    max_els = [67.4, 24.1, 81.2, 15.8, 49.6]
+    az_aos = [312, 185, 290, 45, 210]
+    az_los = [138, 12, 114, 198, 35]
+    durations = [9.2, 5.4, 10.1, 3.8, 7.6]
+    for i, off in enumerate(offsets):
+        aos = now + timedelta(minutes=off)
+        los = aos + timedelta(minutes=durations[i])
+        passes.append({
+            "id": i + 1,
+            "satellite": satellite,
+            "aos_utc": aos.strftime("%H:%M:%S"),
+            "los_utc": los.strftime("%H:%M:%S"),
+            "duration_min": durations[i],
+            "max_elevation_deg": max_els[i],
+            "aos_azimuth_deg": az_aos[i],
+            "los_azimuth_deg": az_los[i],
+            "quality": "EXCELLENT" if max_els[i] > 50 else ("GOOD" if max_els[i] > 20 else "LOW"),
+        })
+    return {"station": "Ahmedabad, IN (23.0225°N, 72.5714°E)", "passes": passes}
+
+
+@app.get("/api/vault/logs")
+def get_vault_logs():
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base_dir = os.path.join(project_root, "data", "telemetry")
+    logs = []
+    for folder in ["hil_side", "mission_control"]:
+        folder_path = os.path.join(base_dir, folder)
+        if not os.path.exists(folder_path):
+            continue
+        for fname in sorted(os.listdir(folder_path), reverse=True):
+            if fname.endswith(".csv"):
+                fpath = os.path.join(folder_path, fname)
+                stat = os.stat(fpath)
+                logs.append({
+                    "id": f"{folder}/{fname}",
+                    "folder": folder,
+                    "filename": fname,
+                    "size_bytes": stat.st_size,
+                    "modified": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                })
+    return {"logs": logs}
+
+
+@app.get("/api/vault/preview")
+def preview_vault_log(id: str, limit: int = 50):
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base_dir = os.path.join(project_root, "data", "telemetry")
+    safe_path = os.path.abspath(os.path.join(base_dir, id))
+    if not safe_path.startswith(base_dir) or not os.path.exists(safe_path):
+        return {"headers": [], "rows": [], "error": "Log file not found"}
+    rows = []
+    headers = []
+    try:
+        with open(safe_path, "r", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            headers = next(reader, [])
+            for idx, row in enumerate(reader):
+                if idx >= limit:
+                    break
+                rows.append(row)
+    except Exception as e:
+        return {"headers": [], "rows": [], "error": str(e)}
+    return {"headers": headers, "rows": rows}
 
 
 class Command(BaseModel):
