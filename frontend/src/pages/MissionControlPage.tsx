@@ -129,16 +129,16 @@ export function MissionControlPage({
         </div>
 
         {/* Right Column: Subsystem Health + Quick ON/OFF Controls */}
-        <div className="bg-[#111419] border border-[#1F242D] rounded p-3 flex flex-col justify-between min-h-0">
+        <div className="bg-[#111419] border border-[#1F242D] rounded p-2.5 flex flex-col justify-between min-h-0 overflow-y-auto">
           <div>
-            <div className="text-[11px] font-mono-tabular uppercase tracking-wider text-[#E6EDF3] font-semibold mb-2">
+            <div className="text-[11px] font-mono-tabular uppercase tracking-wider text-[#E6EDF3] font-semibold mb-1.5">
               Subsystem Health & C2
             </div>
-            <div className="space-y-1.5">
+            <div className="space-y-1">
               {subsystems.map((sub) => (
                 <div
                   key={sub.name}
-                  className="flex items-center justify-between px-2.5 py-1.5 bg-[#0E1116] border border-[#1F242D] rounded"
+                  className="flex items-center justify-between px-2.5 py-1 bg-[#0E1116] border border-[#1F242D] rounded"
                 >
                   <div>
                     <div className="text-[11px] font-mono-tabular font-semibold text-[#E6EDF3]">

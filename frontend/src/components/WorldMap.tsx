@@ -136,6 +136,7 @@ export function WorldMap({ satLat = 12.0, satLon = 24.0, track = [] }: WorldMapP
             fill="none"
             stroke="#06B6D4"
             strokeWidth="1.75"
+            strokeDasharray="4 4"
           />
         )}
 
