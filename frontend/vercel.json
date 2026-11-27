@@ -1,0 +1,16 @@
+{
+  "rewrites": [
+    {
+      "source": "/status",
+      "destination": "https://nanosat-ground-station-controller.onrender.com/status"
+    },
+    {
+      "source": "/command",
+      "destination": "https://nanosat-ground-station-controller.onrender.com/command"
+    },
+    {
+      "source": "/api/:path*",
+      "destination": "https://nanosat-ground-station-controller.onrender.com/api/:path*"
+    }
+  ]
+}
